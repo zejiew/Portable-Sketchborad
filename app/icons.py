@@ -271,5 +271,41 @@ def make_icon(name: str, color: str = "#334155", size: int = 24) -> QIcon:
         path.closeSubpath()
         p.drawPath(path)
 
+    elif name == "underlay":
+        # 叠层/底图图标（上下两个错位图层 + 底部图片轮廓）
+        top = QPainterPath()
+        top.moveTo(12.0, 4.0)
+        top.lineTo(20.5, 8.5)
+        top.lineTo(12.0, 13.0)
+        top.lineTo(3.5, 8.5)
+        top.closeSubpath()
+        p.drawPath(top)
+        mid = QPainterPath()
+        mid.moveTo(3.5, 13.0)
+        mid.lineTo(12.0, 17.5)
+        mid.lineTo(20.5, 13.0)
+        p.drawPath(mid)
+        bot = QPainterPath()
+        bot.moveTo(3.5, 16.5)
+        bot.lineTo(12.0, 21.0)
+        bot.lineTo(20.5, 16.5)
+        p.drawPath(bot)
+
+    elif name == "eye":
+        path = QPainterPath()
+        path.moveTo(2.5, 12.0)
+        path.quadTo(12.0, 4.5, 21.5, 12.0)
+        path.quadTo(12.0, 19.5, 2.5, 12.0)
+        p.drawPath(path)
+        p.drawEllipse(QPointF(12.0, 12.0), 2.8, 2.8)
+
+    elif name == "eye_off":
+        path = QPainterPath()
+        path.moveTo(2.5, 12.0)
+        path.quadTo(12.0, 4.5, 21.5, 12.0)
+        path.quadTo(12.0, 19.5, 2.5, 12.0)
+        p.drawPath(path)
+        p.drawLine(QPointF(4.0, 4.0), QPointF(20.0, 20.0))
+
     p.end()
     return QIcon(pm)

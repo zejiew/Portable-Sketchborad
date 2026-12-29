@@ -165,6 +165,69 @@ def test_clipboard_paste_and_local_save() -> None:
         assert loaded.pixelColor(60, 40) == QColor("#10B981")
 
 
+def test_underlay_tracing_opacity_and_export() -> None:
+    _ensure_app()
+    canvas = DrawingCanvas()
+    canvas.resize_canvas(300, 200)
+
+    # 准备一张纯蓝测试底图
+    ref = QImage(300, 200, QImage.Format.Format_ARGB32_Premultiplied)
+    ref.fill(QColor("#0000FF"))
+
+    assert canvas.set_underlay_image(ref)
+    assert canvas.has_underlay()
+    assert abs(canvas.underlay_opacity - 0.35) < 1e-6
+
+    # 默认导出不含底图（保持纯白背景，方便导出干净描边线稿）
+    comp_default = canvas.render_composite()
+    assert comp_default.pixelColor(150, 100) == QColor("#FFFFFF")
+
+    # 开启“导出含底图”并调整不透明度为 50%，白底+50%纯蓝约等于 (128, 128, 255)
+    canvas.set_underlay_opacity(0.5)
+    canvas.set_underlay_export(True)
+    comp_with_ref = canvas.render_composite()
+    c_blend = comp_with_ref.pixelColor(150, 100)
+    assert 115 <= c_blend.red() <= 140 and 115 <= c_blend.green() <= 140 and c_blend.blue() > 240, (
+        f"预期 50% 半透明蓝底混合结果，实际: {c_blend.getRgb()}"
+    )
+
+    # 在底图上方用红笔描边，红线应覆盖在底图之上
+    canvas.set_tool(ToolType.PEN)
+    canvas.set_pen_color(QColor("#EF4444"))
+    canvas.set_brush_size(8)
+    canvas._draw_freehand_segment(canvas._drawing_layer, [QPointF(100, 100), QPointF(200, 100)])
+    assert canvas.render_composite().pixelColor(150, 100).red() > 200
+
+    # 用橡皮擦擦除描边，底图不应被擦除
+    canvas.set_tool(ToolType.ERASER)
+    canvas.set_brush_size(14)
+    canvas._draw_freehand_segment(canvas._drawing_layer, [QPointF(145, 100), QPointF(155, 100)])
+    c_after_erase = canvas.render_composite().pixelColor(150, 100)
+    assert 115 <= c_after_erase.red() <= 140 and c_after_erase.blue() > 240
+
+    # 清空画布仅清空描边笔迹，保留底图
+    canvas.clear_canvas()
+    assert canvas.has_underlay()
+    assert canvas._drawing_layer.pixelColor(120, 100).alpha() == 0
+
+    # 隐藏底图后即使开启导出含底图，也不应渲染底图
+    canvas.set_underlay_visible(False)
+    assert canvas.render_composite().pixelColor(150, 100) == QColor("#FFFFFF")
+
+    # 适配底图尺寸 & 从粘贴浮层转为底图
+    small_ref = QImage(160, 120, QImage.Format.Format_ARGB32_Premultiplied)
+    small_ref.fill(QColor("#10B981"))
+    assert canvas.start_paste_image(small_ref)
+    assert canvas.convert_pasted_to_underlay()
+    assert not canvas.has_pasted_image()
+    assert canvas.has_underlay()
+    canvas.fit_canvas_to_underlay()
+    assert (canvas.canvas_width, canvas.canvas_height) == (160, 120)
+
+    canvas.clear_underlay()
+    assert not canvas.has_underlay()
+
+
 def test_main_window_smoke() -> None:
     _ensure_app()
     with tempfile.TemporaryDirectory() as tmp:
@@ -173,6 +236,18 @@ def test_main_window_smoke() -> None:
         assert win.canvas.bg_color == QColor("#FFFFFF")
         assert win.canvas.canvas_width == 1280
         assert win.canvas.canvas_height == 720
+        assert not win.underlay_banner.isVisible()
+
+        # 放置底图后控制条自动显示，滑块可调不透明度
+        ref = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
+        ref.fill(QColor("#3B82F6"))
+        assert win.canvas.set_underlay_image(ref)
+        assert not win.underlay_banner.isHidden()
+        win.slider_underlay_opacity.setValue(60)
+        assert abs(win.canvas.underlay_opacity - 0.60) < 1e-6
+        assert win.lbl_underlay_opacity.text() == "60%"
+        win._remove_underlay()
+        assert win.underlay_banner.isHidden()
 
         # 测试一键快存
         win._quick_save()
@@ -187,6 +262,7 @@ if __name__ == "__main__":
         test_brushes_eraser_layer_separation_and_undo,
         test_flood_fill_and_shapes,
         test_clipboard_paste_and_local_save,
+        test_underlay_tracing_opacity_and_export,
         test_main_window_smoke,
     ]
     for fn in tests:

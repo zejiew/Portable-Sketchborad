@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSlider,
     QToolButton,
@@ -115,6 +116,11 @@ class MainWindow(QMainWindow):
         self.paste_banner.hide()
         main_layout.addWidget(self.paste_banner)
 
+        # 3.5 描边底图控制条（仅存在底图时出现）
+        self.underlay_banner = self._build_underlay_banner()
+        self.underlay_banner.hide()
+        main_layout.addWidget(self.underlay_banner)
+
         # 4. 中间区域：左侧工具栏 + 主画布
         center_row = QHBoxLayout()
         center_row.setContentsMargins(0, 0, 0, 0)
@@ -181,12 +187,18 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self._vdivider())
 
-        # 快速粘贴 & 一键复制到剪贴板（核心高频功能）
+        # 快速粘贴 & 描边底图 & 一键复制到剪贴板（核心高频功能）
         self.btn_paste = QPushButton("粘贴图片")
         self.btn_paste.setObjectName("SecondaryActionBtn")
         self.btn_paste.setIcon(make_icon("paste", "#1E293B", 18))
         self.btn_paste.setToolTip("从剪贴板快速粘贴图片到画板 (Ctrl+V)")
         layout.addWidget(self.btn_paste)
+
+        self.btn_underlay = QPushButton("底图")
+        self.btn_underlay.setObjectName("SecondaryActionBtn")
+        self.btn_underlay.setIcon(make_icon("underlay", "#7C3AED", 18))
+        self.btn_underlay.setToolTip("放置参考底图在画布下方，调节不透明度进行描边")
+        layout.addWidget(self.btn_underlay)
 
         self.btn_copy = QPushButton("复制到剪贴板")
         self.btn_copy.setObjectName("PrimaryCopyBtn")
@@ -331,6 +343,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(lbl)
         layout.addStretch()
 
+        btn_to_underlay = QPushButton("设为描边底图")
+        btn_to_underlay.setObjectName("SecondaryActionBtn")
+        btn_to_underlay.setToolTip("将当前图片放到绘制层下方作为半透明底图进行描边")
+        btn_to_underlay.clicked.connect(self._convert_pasted_to_underlay)
+        layout.addWidget(btn_to_underlay)
+
         btn_fit = QPushButton("画布适配图片尺寸")
         btn_fit.setObjectName("SecondaryActionBtn")
         btn_fit.clicked.connect(self.canvas.fit_canvas_to_pasted_image)
@@ -344,6 +362,73 @@ class MainWindow(QMainWindow):
         btn_cancel = QPushButton("取消 (Esc)")
         btn_cancel.clicked.connect(self.canvas.cancel_pasted_image)
         layout.addWidget(btn_cancel)
+        return banner
+
+    def _build_underlay_banner(self) -> QWidget:
+        banner = QWidget()
+        banner.setStyleSheet(
+            "background-color: #F5F3FF; border-bottom: 1px solid #DDD6FE; color: #5B21B6;"
+        )
+        banner.setFixedHeight(38)
+        layout = QHBoxLayout(banner)
+        layout.setContentsMargins(14, 4, 14, 4)
+        layout.setSpacing(8)
+
+        lbl_title = QLabel("描边底图")
+        lbl_title.setStyleSheet("font-weight: 600; color: #5B21B6;")
+        layout.addWidget(lbl_title)
+
+        self.btn_underlay_visible = QToolButton()
+        self.btn_underlay_visible.setCheckable(True)
+        self.btn_underlay_visible.setChecked(True)
+        self.btn_underlay_visible.setIcon(make_icon("eye", "#5B21B6", 17))
+        self.btn_underlay_visible.setToolTip("显示 / 隐藏参考底图")
+        layout.addWidget(self.btn_underlay_visible)
+
+        lbl_op = QLabel("不透明度:")
+        lbl_op.setStyleSheet("color: #6D28D9;")
+        layout.addWidget(lbl_op)
+
+        self.slider_underlay_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.slider_underlay_opacity.setRange(0, 100)
+        self.slider_underlay_opacity.setValue(int(round(self.canvas.underlay_opacity * 100)))
+        self.slider_underlay_opacity.setFixedWidth(116)
+        self.slider_underlay_opacity.setToolTip("调整底图不透明度，方便对照描边")
+        layout.addWidget(self.slider_underlay_opacity)
+
+        self.lbl_underlay_opacity = QLabel(f"{int(round(self.canvas.underlay_opacity * 100))}%")
+        self.lbl_underlay_opacity.setObjectName("BadgeLabel")
+        self.lbl_underlay_opacity.setFixedWidth(44)
+        self.lbl_underlay_opacity.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.lbl_underlay_opacity)
+
+        self.btn_underlay_edit = QPushButton("调整位置")
+        self.btn_underlay_edit.setCheckable(True)
+        self.btn_underlay_edit.setObjectName("SecondaryActionBtn")
+        self.btn_underlay_edit.setToolTip("开启后可在画布上拖动与缩放底图，完成后再次点击或按回车锁定")
+        layout.addWidget(self.btn_underlay_edit)
+
+        self.btn_underlay_fit = QPushButton("适配尺寸")
+        self.btn_underlay_fit.setObjectName("SecondaryActionBtn")
+        self.btn_underlay_fit.setToolTip("将画布尺寸调整为底图原始分辨率")
+        layout.addWidget(self.btn_underlay_fit)
+
+        self.btn_underlay_replace = QPushButton("更换底图")
+        self.btn_underlay_replace.setObjectName("SecondaryActionBtn")
+        layout.addWidget(self.btn_underlay_replace)
+
+        self.chk_underlay_export = QCheckBox("导出含底图")
+        self.chk_underlay_export.setChecked(False)
+        self.chk_underlay_export.setToolTip("勾选后复制或保存时保留底图；默认不勾选，仅导出描边作品")
+        layout.addWidget(self.chk_underlay_export)
+
+        layout.addStretch(1)
+
+        self.btn_underlay_remove = QPushButton("移除")
+        self.btn_underlay_remove.setStyleSheet("color: #DC2626;")
+        self.btn_underlay_remove.setToolTip("移除当前参考底图（不影响已绘制笔迹）")
+        layout.addWidget(self.btn_underlay_remove)
+
         return banner
 
     def _build_tool_dock(self) -> QWidget:
@@ -445,6 +530,7 @@ class MainWindow(QMainWindow):
         self.btn_redo.clicked.connect(self.canvas.redo)
         self.btn_clear.clicked.connect(self._clear_canvas)
         self.btn_paste.clicked.connect(self._paste_from_clipboard)
+        self.btn_underlay.clicked.connect(self._open_underlay_menu)
         self.btn_copy.clicked.connect(lambda: self._copy_to_clipboard(transparent_only=False))
         self.btn_quick_save.clicked.connect(self._quick_save)
         self.btn_save.clicked.connect(lambda: self._save_file(save_as=False))
@@ -465,7 +551,17 @@ class MainWindow(QMainWindow):
         self.canvas.colorPicked.connect(self._on_eyedropper_picked)
         self.canvas.cursorPosChanged.connect(self._on_cursor_moved)
         self.canvas.pasteStateChanged.connect(self.paste_banner.setVisible)
+        self.canvas.underlayStateChanged.connect(self._on_underlay_state_changed)
+        self.canvas.underlayEditingChanged.connect(self._on_underlay_editing_changed)
         self.canvas.toastRequested.connect(self.toast.show_message)
+
+        self.btn_underlay_visible.toggled.connect(self._on_underlay_visible_toggled)
+        self.slider_underlay_opacity.valueChanged.connect(self._on_underlay_opacity_changed)
+        self.btn_underlay_edit.toggled.connect(self._on_underlay_edit_toggled)
+        self.btn_underlay_fit.clicked.connect(self.canvas.fit_canvas_to_underlay)
+        self.btn_underlay_replace.clicked.connect(self._import_underlay_from_file)
+        self.chk_underlay_export.toggled.connect(self.canvas.set_underlay_export)
+        self.btn_underlay_remove.clicked.connect(self._remove_underlay)
 
     def _register_shortcuts(self) -> None:
         bindings = [
@@ -681,6 +777,101 @@ class MainWindow(QMainWindow):
             self.toast.show_message("已从剪贴板粘贴图片，拖动调整位置后回车确认")
         else:
             self.toast.show_message("剪贴板中没有检测到图片")
+
+    # ------------------------------------------------------------------
+    # 描边参考底图操作
+    # ------------------------------------------------------------------
+    def _open_underlay_menu(self) -> None:
+        menu = QMenu(self)
+        act_file = menu.addAction("从本地选择底图...")
+        act_clip = menu.addAction("从剪贴板设为底图")
+        act_toggle_bar = None
+        act_remove = None
+        if self.canvas.has_underlay():
+            menu.addSeparator()
+            bar_label = "隐藏底图控制条" if self.underlay_banner.isVisible() else "显示底图控制条"
+            act_toggle_bar = menu.addAction(bar_label)
+            act_remove = menu.addAction("移除当前底图")
+
+        chosen = menu.exec(self.btn_underlay.mapToGlobal(self.btn_underlay.rect().bottomLeft()))
+        if chosen is None:
+            return
+        if chosen == act_file:
+            self._import_underlay_from_file()
+        elif chosen == act_clip:
+            self._import_underlay_from_clipboard()
+        elif act_toggle_bar is not None and chosen == act_toggle_bar:
+            self.underlay_banner.setVisible(not self.underlay_banner.isVisible())
+        elif act_remove is not None and chosen == act_remove:
+            self._remove_underlay()
+
+    def _import_underlay_from_file(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择描边底图",
+            "",
+            "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)",
+        )
+        if not file_path:
+            return
+        if self.canvas.set_underlay_from_file(file_path):
+            pct = int(round(self.canvas.underlay_opacity * 100))
+            self.toast.show_message(f"已放置底图（不透明度 {pct}%），可直接开始描边")
+        else:
+            self.toast.show_message("无法加载该图片文件")
+
+    def _import_underlay_from_clipboard(self) -> None:
+        if self.canvas.set_underlay_from_clipboard():
+            pct = int(round(self.canvas.underlay_opacity * 100))
+            self.toast.show_message(f"已将剪贴板图片设为底图（不透明度 {pct}%）")
+        else:
+            self.toast.show_message("剪贴板中没有检测到图片")
+
+    def _convert_pasted_to_underlay(self) -> None:
+        if self.canvas.convert_pasted_to_underlay():
+            pct = int(round(self.canvas.underlay_opacity * 100))
+            self.toast.show_message(f"已转为描边底图（不透明度 {pct}%），可直接开始描边")
+
+    def _remove_underlay(self) -> None:
+        self.canvas.clear_underlay()
+        self.toast.show_message("已移除参考底图")
+
+    def _on_underlay_state_changed(self, has_underlay: bool) -> None:
+        self.underlay_banner.setVisible(has_underlay)
+        if has_underlay:
+            self.btn_underlay_visible.blockSignals(True)
+            self.btn_underlay_visible.setChecked(self.canvas.underlay_visible)
+            self.btn_underlay_visible.setIcon(
+                make_icon("eye" if self.canvas.underlay_visible else "eye_off", "#5B21B6", 17)
+            )
+            self.btn_underlay_visible.blockSignals(False)
+
+            pct = int(round(self.canvas.underlay_opacity * 100))
+            self.slider_underlay_opacity.blockSignals(True)
+            self.slider_underlay_opacity.setValue(pct)
+            self.slider_underlay_opacity.blockSignals(False)
+            self.lbl_underlay_opacity.setText(f"{pct}%")
+
+    def _on_underlay_visible_toggled(self, visible: bool) -> None:
+        self.canvas.set_underlay_visible(visible)
+        self.btn_underlay_visible.setIcon(
+            make_icon("eye" if visible else "eye_off", "#5B21B6", 17)
+        )
+
+    def _on_underlay_opacity_changed(self, value: int) -> None:
+        self.canvas.set_underlay_opacity(value / 100.0)
+        self.lbl_underlay_opacity.setText(f"{value}%")
+
+    def _on_underlay_edit_toggled(self, editing: bool) -> None:
+        self.canvas.set_underlay_editing(editing)
+        if editing:
+            self.toast.show_message("底图调整模式：拖动移动，拖拽四角等比缩放，双击或回车锁定")
+
+    def _on_underlay_editing_changed(self, editing: bool) -> None:
+        self.btn_underlay_edit.blockSignals(True)
+        self.btn_underlay_edit.setChecked(editing)
+        self.btn_underlay_edit.setText("锁定底图" if editing else "调整位置")
+        self.btn_underlay_edit.blockSignals(False)
 
     def _quick_save(self) -> None:
         save_dir = Path(self.config.quick_save_dir or self.store.default_export_dir)

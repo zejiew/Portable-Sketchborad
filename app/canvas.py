@@ -77,6 +77,8 @@ class DrawingCanvas(QWidget):
     colorPicked = Signal(QColor)             # 吸管取色
     cursorPosChanged = Signal(int, int)      # 画布坐标 (-1, -1 表示离开)
     pasteStateChanged = Signal(bool)         # 是否正处于粘贴图片调整状态
+    underlayStateChanged = Signal(bool)      # 是否存在描边底图
+    underlayEditingChanged = Signal(bool)    # 是否正处于底图位置/缩放调整模式
     toastRequested = Signal(str)             # 提示消息
 
     MAX_HISTORY = 50
@@ -132,6 +134,17 @@ class DrawingCanvas(QWidget):
         self._paste_drag_mode: str | None = None  # "move" | handle key
         self._paste_drag_start = QPointF()
         self._paste_orig_rect = QRectF()
+
+        # 描边参考底图层（位于背景之上、绘制层之下）
+        self._underlay_image: QImage | None = None
+        self._underlay_rect = QRectF()
+        self._underlay_opacity: float = 0.35
+        self._underlay_visible: bool = True
+        self._underlay_editing: bool = False
+        self._underlay_export: bool = False
+        self._underlay_drag_mode: str | None = None
+        self._underlay_drag_start = QPointF()
+        self._underlay_orig_rect = QRectF()
 
         # 行内文字输入框
         self._text_editor: QLineEdit | None = None
@@ -283,6 +296,7 @@ class DrawingCanvas(QWidget):
         if tool != self.current_tool:
             self.commit_text_editor()
             self.commit_pasted_image()
+            self.set_underlay_editing(False)
             self.current_tool = tool
             self._update_cursor()
             self.update()
@@ -429,8 +443,12 @@ class DrawingCanvas(QWidget):
     # ------------------------------------------------------------------
     # 导出、本地保存与剪贴板交互
     # ------------------------------------------------------------------
-    def render_composite(self, force_opaque_bg: QColor | None = None) -> QImage:
-        """合成最终图像（背景层 + 绘制层 + 未落定的粘贴浮层）。"""
+    def render_composite(
+        self,
+        force_opaque_bg: QColor | None = None,
+        include_underlay: bool | None = None,
+    ) -> QImage:
+        """合成最终图像（背景层 + [可选底图层] + 绘制层 + 未落定的粘贴浮层）。"""
         out = QImage(self.canvas_width, self.canvas_height, QImage.Format.Format_ARGB32_Premultiplied)
         if force_opaque_bg is not None:
             out.fill(force_opaque_bg)
@@ -444,6 +462,19 @@ class DrawingCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         if self.bg_style != BackgroundStyle.TRANSPARENT:
             p.drawImage(0, 0, self._bg_cache)
+
+        show_underlay = self._underlay_export if include_underlay is None else include_underlay
+        if (
+            show_underlay
+            and self._underlay_image is not None
+            and self._underlay_visible
+            and self._underlay_opacity > 0.0
+        ):
+            p.save()
+            p.setOpacity(self._underlay_opacity)
+            p.drawImage(self._underlay_rect, self._underlay_image)
+            p.restore()
+
         p.drawImage(0, 0, self._drawing_layer)
         if self._pasted_image is not None:
             p.drawImage(self._pasted_rect, self._pasted_image)
@@ -507,12 +538,10 @@ class DrawingCanvas(QWidget):
         path.parent.mkdir(parents=True, exist_ok=True)
         return img.save(str(path))
 
-    def paste_from_clipboard(self) -> bool:
-        """从系统剪贴板快速粘贴图片到画板（支持拖动位置和缩放大小）。"""
-        self.commit_text_editor()
+    def _load_clipboard_image(self) -> QImage:
         clipboard = QGuiApplication.clipboard()
         if clipboard is None:
-            return False
+            return QImage()
 
         mime = clipboard.mimeData()
         img = QImage()
@@ -530,7 +559,12 @@ class DrawingCanvas(QWidget):
                             break
         else:
             img = clipboard.image()
+        return img
 
+    def paste_from_clipboard(self) -> bool:
+        """从系统剪贴板快速粘贴图片到画板（支持拖动位置和缩放大小）。"""
+        self.commit_text_editor()
+        img = self._load_clipboard_image()
         if img.isNull():
             return False
 
@@ -541,10 +575,16 @@ class DrawingCanvas(QWidget):
         if image.isNull():
             return False
         self.commit_pasted_image()
+        self.set_underlay_editing(False)
         img = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
         self._pasted_image = img
+        self._pasted_rect = self._calc_centered_fit_rect(img)
+        self.pasteStateChanged.emit(True)
+        self.update()
+        return True
 
-        # 如果图片超过画布，自动等比缩放适配到画布的 90% 以内，方便操作
+    def _calc_centered_fit_rect(self, img: QImage) -> QRectF:
+        """计算图片居中放置在画布内（超出时等比缩放到 92% 以内）的矩形区域。"""
         w, h = float(img.width()), float(img.height())
         max_w = self.canvas_width * 0.92
         max_h = self.canvas_height * 0.92
@@ -552,13 +592,9 @@ class DrawingCanvas(QWidget):
             ratio = min(max_w / w, max_h / h)
             w *= ratio
             h *= ratio
-
         x = (self.canvas_width - w) / 2.0
         y = (self.canvas_height - h) / 2.0
-        self._pasted_rect = QRectF(x, y, w, h)
-        self.pasteStateChanged.emit(True)
-        self.update()
-        return True
+        return QRectF(x, y, w, h)
 
     def has_pasted_image(self) -> bool:
         return self._pasted_image is not None
@@ -606,11 +642,132 @@ class DrawingCanvas(QWidget):
         self.update()
 
     # ------------------------------------------------------------------
-    # 粘贴图片控制点命中检测
+    # 描边参考底图管理
     # ------------------------------------------------------------------
-    def _paste_handles_widget(self) -> dict[str, QPointF]:
-        tl = self.canvas_to_widget(self._pasted_rect.topLeft())
-        br = self.canvas_to_widget(self._pasted_rect.bottomRight())
+    def has_underlay(self) -> bool:
+        return self._underlay_image is not None
+
+    @property
+    def underlay_opacity(self) -> float:
+        return self._underlay_opacity
+
+    @property
+    def underlay_visible(self) -> bool:
+        return self._underlay_visible
+
+    @property
+    def underlay_editing(self) -> bool:
+        return self._underlay_editing
+
+    @property
+    def underlay_export(self) -> bool:
+        return self._underlay_export
+
+    def set_underlay_image(self, image: QImage, rect: QRectF | None = None) -> bool:
+        """设置描边参考底图（位于绘制层下方，默认锁定位置可直接描边）。"""
+        if image.isNull():
+            return False
+        self.commit_text_editor()
+        img = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        self._underlay_image = img
+        self._underlay_rect = QRectF(rect) if rect is not None else self._calc_centered_fit_rect(img)
+        self._underlay_visible = True
+        self._underlay_editing = False
+        self._underlay_drag_mode = None
+        self.underlayStateChanged.emit(True)
+        self.underlayEditingChanged.emit(False)
+        self.update()
+        return True
+
+    def set_underlay_from_file(self, file_path: str | Path) -> bool:
+        img = QImage(str(file_path))
+        if img.isNull():
+            return False
+        return self.set_underlay_image(img)
+
+    def set_underlay_from_clipboard(self) -> bool:
+        self.commit_text_editor()
+        img = self._load_clipboard_image()
+        if img.isNull():
+            return False
+        return self.set_underlay_image(img)
+
+    def convert_pasted_to_underlay(self) -> bool:
+        """将当前粘贴浮层直接转为下方描边底图。"""
+        if self._pasted_image is None:
+            return False
+        img = self._pasted_image
+        rect = QRectF(self._pasted_rect)
+        self._pasted_image = None
+        self._paste_drag_mode = None
+        self.pasteStateChanged.emit(False)
+        return self.set_underlay_image(img, rect=rect)
+
+    def clear_underlay(self) -> None:
+        if self._underlay_image is None:
+            return
+        self._underlay_image = None
+        self._underlay_editing = False
+        self._underlay_drag_mode = None
+        self.underlayEditingChanged.emit(False)
+        self.underlayStateChanged.emit(False)
+        self._update_cursor()
+        self.update()
+
+    def set_underlay_opacity(self, opacity: float) -> None:
+        self._underlay_opacity = max(0.0, min(1.0, float(opacity)))
+        self.update()
+
+    def set_underlay_visible(self, visible: bool) -> None:
+        self._underlay_visible = bool(visible)
+        if not self._underlay_visible and self._underlay_editing:
+            self._underlay_editing = False
+            self._underlay_drag_mode = None
+            self.underlayEditingChanged.emit(False)
+            self._update_cursor()
+        self.update()
+
+    def set_underlay_editing(self, editing: bool) -> None:
+        target = bool(editing) and self._underlay_image is not None
+        if target:
+            self.commit_text_editor()
+            self.commit_pasted_image()
+            self._underlay_visible = True
+        if target != self._underlay_editing:
+            self._underlay_editing = target
+            self._underlay_drag_mode = None
+            self.underlayEditingChanged.emit(target)
+            self._update_cursor()
+            self.update()
+
+    def set_underlay_export(self, include: bool) -> None:
+        self._underlay_export = bool(include)
+
+    def fit_canvas_to_underlay(self) -> None:
+        """将画布尺寸调整为底图原始分辨率，并将底图铺满画布。"""
+        if self._underlay_image is None:
+            return
+        w = max(64, min(8192, self._underlay_image.width()))
+        h = max(64, min(8192, self._underlay_image.height()))
+        self.resize_canvas(w, h, scale_content=False)
+        self._underlay_rect = QRectF(0.0, 0.0, float(w), float(h))
+        self.set_underlay_editing(False)
+        self.update()
+        self.toastRequested.emit(f"画布已适配底图尺寸 ({w}×{h})")
+
+    def reset_underlay_position(self) -> None:
+        """将底图重新居中适配到当前画布。"""
+        if self._underlay_image is None:
+            return
+        self._underlay_rect = self._calc_centered_fit_rect(self._underlay_image)
+        self.update()
+
+    # ------------------------------------------------------------------
+    # 矩形浮层控制点命中检测与缩放计算（粘贴浮层 & 底图调整共用）
+    # ------------------------------------------------------------------
+    def _rect_handles_widget(self, canvas_rect: QRectF) -> dict[str, QPointF]:
+        tl = self.canvas_to_widget(canvas_rect.topLeft())
+        br = self.canvas_to_widget(canvas_rect.bottomRight())
         tr = QPointF(br.x(), tl.y())
         bl = QPointF(tl.x(), br.y())
         mx = (tl.x() + br.x()) / 2.0
@@ -626,17 +783,47 @@ class DrawingCanvas(QWidget):
             "r": QPointF(br.x(), my),
         }
 
-    def _hit_test_paste(self, widget_pos: QPointF) -> str | None:
-        if self._pasted_image is None:
-            return None
-        for key, pt in self._paste_handles_widget().items():
+    def _hit_test_rect(self, canvas_rect: QRectF, widget_pos: QPointF) -> str | None:
+        for key, pt in self._rect_handles_widget(canvas_rect).items():
             if math.hypot(widget_pos.x() - pt.x(), widget_pos.y() - pt.y()) <= self.HANDLE_RADIUS + 4:
                 return key
-        tl = self.canvas_to_widget(self._pasted_rect.topLeft())
-        br = self.canvas_to_widget(self._pasted_rect.bottomRight())
+        tl = self.canvas_to_widget(canvas_rect.topLeft())
+        br = self.canvas_to_widget(canvas_rect.bottomRight())
         if QRectF(tl, br).normalized().contains(widget_pos):
             return "move"
         return None
+
+    @staticmethod
+    def _compute_resized_rect(orig: QRectF, mode: str, dx: float, dy: float, free_aspect: bool) -> QRectF:
+        if mode == "move":
+            return orig.translated(dx, dy)
+        r = QRectF(orig)
+        aspect = orig.width() / max(1.0, orig.height())
+        if "l" in mode:
+            r.setLeft(min(r.right() - 16, orig.left() + dx))
+        if "r" in mode:
+            r.setRight(max(r.left() + 16, orig.right() + dx))
+        if "t" in mode:
+            r.setTop(min(r.bottom() - 16, orig.top() + dy))
+        if "b" in mode:
+            r.setBottom(max(r.top() + 16, orig.bottom() + dy))
+
+        if len(mode) == 2 and not free_aspect:
+            new_w = r.width()
+            new_h = max(16.0, new_w / aspect)
+            if "t" in mode:
+                r.setTop(r.bottom() - new_h)
+            else:
+                r.setBottom(r.top() + new_h)
+        return r
+
+    def _paste_handles_widget(self) -> dict[str, QPointF]:
+        return self._rect_handles_widget(self._pasted_rect)
+
+    def _hit_test_paste(self, widget_pos: QPointF) -> str | None:
+        if self._pasted_image is None:
+            return None
+        return self._hit_test_rect(self._pasted_rect, widget_pos)
 
     # ------------------------------------------------------------------
     # 笔刷绘制核心实现
@@ -875,7 +1062,8 @@ class DrawingCanvas(QWidget):
 
         fill_color = self._effective_stroke_color()
         comp = self.render_composite(
-            force_opaque_bg=QColor("#FFFFFF") if self.bg_style == BackgroundStyle.TRANSPARENT else None
+            force_opaque_bg=QColor("#FFFFFF") if self.bg_style == BackgroundStyle.TRANSPARENT else None,
+            include_underlay=False,
         )
         target_qcolor = comp.pixelColor(x, y)
         if (
@@ -1005,7 +1193,8 @@ class DrawingCanvas(QWidget):
         if not (0 <= x < self.canvas_width and 0 <= y < self.canvas_height):
             return
         comp = self.render_composite(
-            force_opaque_bg=QColor("#FFFFFF") if self.bg_style == BackgroundStyle.TRANSPARENT else None
+            force_opaque_bg=QColor("#FFFFFF") if self.bg_style == BackgroundStyle.TRANSPARENT else None,
+            include_underlay=True,
         )
         color = comp.pixelColor(x, y)
         color.setAlpha(255)
@@ -1048,6 +1237,18 @@ class DrawingCanvas(QWidget):
                 return
             else:
                 self.commit_pasted_image()
+
+        # 若处于底图位置/大小调整模式，允许自由拖拽与缩放底图
+        if self._underlay_image is not None and self._underlay_editing:
+            hit = self._hit_test_rect(self._underlay_rect, wpos)
+            if hit is not None:
+                self._underlay_drag_mode = hit
+                self._underlay_drag_start = cpos
+                self._underlay_orig_rect = QRectF(self._underlay_rect)
+                return
+            else:
+                self.set_underlay_editing(False)
+                return
 
         # Alt + 左键：任意工具下快速吸色
         if event.modifiers() & Qt.KeyboardModifier.AltModifier:
@@ -1117,37 +1318,31 @@ class DrawingCanvas(QWidget):
         if self._pasted_image is not None and self._paste_drag_mode is not None:
             dx = cpos.x() - self._paste_drag_start.x()
             dy = cpos.y() - self._paste_drag_start.y()
-            orig = self._paste_orig_rect
-            mode = self._paste_drag_mode
-            if mode == "move":
-                self._pasted_rect = orig.translated(dx, dy)
-            else:
-                r = QRectF(orig)
-                aspect = orig.width() / max(1.0, orig.height())
-                if "l" in mode:
-                    r.setLeft(min(r.right() - 16, orig.left() + dx))
-                if "r" in mode:
-                    r.setRight(max(r.left() + 16, orig.right() + dx))
-                if "t" in mode:
-                    r.setTop(min(r.bottom() - 16, orig.top() + dy))
-                if "b" in mode:
-                    r.setBottom(max(r.top() + 16, orig.bottom() + dy))
-
-                # 四角拖拽默认保持原图纵横比（按住 Shift 可自由拉伸）
-                if len(mode) == 2 and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-                    new_w = r.width()
-                    new_h = max(16.0, new_w / aspect)
-                    if "t" in mode:
-                        r.setTop(r.bottom() - new_h)
-                    else:
-                        r.setBottom(r.top() + new_h)
-                self._pasted_rect = r
+            free_aspect = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._pasted_rect = self._compute_resized_rect(
+                self._paste_orig_rect, self._paste_drag_mode, dx, dy, free_aspect
+            )
             self.update()
             return
 
-        # 粘贴浮层悬停光标提示
-        if self._pasted_image is not None and not self._is_drawing:
-            hit = self._hit_test_paste(wpos)
+        # 处理底图位置与缩放调整
+        if self._underlay_image is not None and self._underlay_editing and self._underlay_drag_mode is not None:
+            dx = cpos.x() - self._underlay_drag_start.x()
+            dy = cpos.y() - self._underlay_drag_start.y()
+            free_aspect = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._underlay_rect = self._compute_resized_rect(
+                self._underlay_orig_rect, self._underlay_drag_mode, dx, dy, free_aspect
+            )
+            self.update()
+            return
+
+        # 粘贴浮层 / 底图调整模式悬停光标提示
+        if (self._pasted_image is not None or (self._underlay_image is not None and self._underlay_editing)) and not self._is_drawing:
+            hit = (
+                self._hit_test_paste(wpos)
+                if self._pasted_image is not None
+                else self._hit_test_rect(self._underlay_rect, wpos)
+            )
             cursor_map = {
                 "move": Qt.CursorShape.SizeAllCursor,
                 "tl": Qt.CursorShape.SizeFDiagCursor,
@@ -1198,6 +1393,10 @@ class DrawingCanvas(QWidget):
             self._paste_drag_mode = None
             return
 
+        if self._underlay_drag_mode is not None:
+            self._underlay_drag_mode = None
+            return
+
         if not self._is_drawing:
             return
 
@@ -1226,6 +1425,9 @@ class DrawingCanvas(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if self._pasted_image is not None:
             self.commit_pasted_image()
+            return
+        if self._underlay_editing:
+            self.set_underlay_editing(False)
             return
         super().mouseDoubleClickEvent(event)
 
@@ -1257,9 +1459,15 @@ class DrawingCanvas(QWidget):
             if self._pasted_image is not None:
                 self.cancel_pasted_image()
                 return
+            if self._underlay_editing:
+                self.set_underlay_editing(False)
+                return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self._pasted_image is not None:
                 self.commit_pasted_image()
+                return
+            if self._underlay_editing:
+                self.set_underlay_editing(False)
                 return
         super().keyPressEvent(event)
 
@@ -1331,6 +1539,16 @@ class DrawingCanvas(QWidget):
         else:
             p.drawImage(canvas_rect, self._bg_cache)
 
+        # 3.5 描边参考底图（位于背景之上、绘制层之下，可调不透明度）
+        if self._underlay_image is not None and self._underlay_visible and self._underlay_opacity > 0.0:
+            p.save()
+            p.setClipRect(canvas_rect)
+            p.setOpacity(self._underlay_opacity)
+            tl = self.canvas_to_widget(self._underlay_rect.topLeft())
+            br = self.canvas_to_widget(self._underlay_rect.bottomRight())
+            p.drawImage(QRectF(tl, br), self._underlay_image)
+            p.restore()
+
         # 4. 绘制层
         p.drawImage(canvas_rect, self._drawing_layer)
 
@@ -1378,6 +1596,21 @@ class DrawingCanvas(QWidget):
             for pt in self._paste_handles_widget().values():
                 p.drawEllipse(pt, self.HANDLE_RADIUS, self.HANDLE_RADIUS)
 
+        # 7.5 底图调整控制框（紫色虚线框 + 8 个拖拽手柄）
+        if self._underlay_image is not None and self._underlay_editing:
+            tl = self.canvas_to_widget(self._underlay_rect.topLeft())
+            br = self.canvas_to_widget(self._underlay_rect.bottomRight())
+            box = QRectF(tl, br).normalized()
+            dash_pen = QPen(QColor("#7C3AED"), 1.6, Qt.PenStyle.DashLine)
+            p.setPen(dash_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(box)
+
+            p.setPen(QPen(QColor("#7C3AED"), 1.5))
+            p.setBrush(QBrush(QColor("#FFFFFF")))
+            for pt in self._rect_handles_widget(self._underlay_rect).values():
+                p.drawEllipse(pt, self.HANDLE_RADIUS, self.HANDLE_RADIUS)
+
         # 8. 画布 Crisp 边框
         p.setPen(QPen(QColor("#CBD5E1"), 1.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1388,6 +1621,7 @@ class DrawingCanvas(QWidget):
             self._hover_widget_pos is not None
             and not self._is_panning
             and self._pasted_image is None
+            and not self._underlay_editing
             and canvas_rect.contains(self._hover_widget_pos)
             and self.current_tool
             in (ToolType.PEN, ToolType.PENCIL, ToolType.HIGHLIGHTER, ToolType.AIRBRUSH, ToolType.ERASER)
